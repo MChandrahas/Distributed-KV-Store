@@ -1,17 +1,15 @@
-# 1. Build Stage: Use a heavy image with Gradle to compile the code
+# Build stage
 FROM gradle:8.5-jdk17 AS builder
 WORKDIR /app
 COPY . .
-RUN ./gradlew installDist
+RUN gradle --no-daemon installDist
 
-# 2. Run Stage: Use a tiny image (Alpine Linux) to run the app
+# Run stage
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
-# Copy the compiled "install" folder from the builder stage
 COPY --from=builder /app/app/build/install/app .
 
-# Expose the gRPC port
-EXPOSE 9090
+# 9090: gRPC for clients and other nodes. 8080: JSON status page.
+EXPOSE 9090 8080
 
-# Command to run the server
 CMD ["./bin/app"]

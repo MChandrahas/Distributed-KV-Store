@@ -1,0 +1,88 @@
+# Three-node cluster. Each pod runs the KV store and the metrics exporter.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kv
+  labels: {app: kv}
+spec:
+  clusterIP: None                  # Gives each pod its own name: kv-0.kv, kv-1.kv, kv-2.kv
+  publishNotReadyAddresses: true   # Nodes must find each other before any of them is ready
+  selector: {app: kv}
+  ports:
+    - {name: grpc, port: 9090}
+    - {name: metrics, port: 9100}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kv
+spec:
+  serviceName: kv
+  replicas: 3                      # Changing this alone is not enough: PEERS must list every node
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: kv}
+  template:
+    metadata:
+      labels: {app: kv}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      affinity:
+        podAntiAffinity:           # Use different machines where there are enough of them
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app: kv}
+      containers:
+        - name: kv-store
+          image: kv-store:latest
+          imagePullPolicy: Never  # Built locally; Docker Hub has no such image
+          env:
+            - {name: PEERS, value: "kv-0.kv:9090,kv-1.kv:9090,kv-2.kv:9090"}
+            - {name: JAVA_OPTS, value: "-XX:MaxRAMPercentage=70"}
+          ports:
+            - {name: grpc, containerPort: 9090}
+            - {name: status, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /status, port: status}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /status, port: status}
+            initialDelaySeconds: 15
+          resources:
+            requests: {cpu: 100m, memory: 192Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: data, mountPath: /app/kv-data}
+        - name: exporter
+          image: kv-exporter:latest
+          imagePullPolicy: Never  # Built locally; Docker Hub has no such image
+          ports:
+            - {name: metrics, containerPort: 9100}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kv
+spec:
+  maxUnavailable: 1                # Losing two of three nodes stops all reads and writes
+  selector:
+    matchLabels: {app: kv}

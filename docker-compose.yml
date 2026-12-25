@@ -1,54 +1,29 @@
-version: '3.8'
+# Each node needs its own hostname and volume. PEERS is the same list everywhere.
+x-node: &node
+  image: kv-store:latest
+  build: .
+  restart: unless-stopped
+  environment:
+    PEERS: kv-node-1:9090,kv-node-2:9090,kv-node-3:9090
 
 services:
-  # --- Node 1 ---
   node1:
-    image: kv-store:latest
-    container_name: kv-node-1
+    <<: *node
     hostname: kv-node-1
-    ports:
-      - "9091:9090"
-    environment:
-      - PEERS=kv-node-2:9090,kv-node-3:9090
-      - HOSTNAME=node1
-    volumes:
-      - ./cluster-data/node1:/app/kv-data
-    networks:
-      - kv-net
-    depends_on:
-      - node2
-      - node3
+    container_name: kv-node-1
+    ports: ["9091:9090", "8081:8080"]
+    volumes: ["./cluster-data/node1:/app/kv-data"]
 
-  # --- Node 2 ---
   node2:
-    image: kv-store:latest
-    container_name: kv-node-2
+    <<: *node
     hostname: kv-node-2
-    ports:
-      - "9092:9090"
-    environment:
-      - PEERS=kv-node-1:9090,kv-node-3:9090  # <--- ADDED THIS
-      - HOSTNAME=node2
-    volumes:
-      - ./cluster-data/node2:/app/kv-data
-    networks:
-      - kv-net
+    container_name: kv-node-2
+    ports: ["9092:9090", "8082:8080"]
+    volumes: ["./cluster-data/node2:/app/kv-data"]
 
-  # --- Node 3 ---
   node3:
-    image: kv-store:latest
-    container_name: kv-node-3
+    <<: *node
     hostname: kv-node-3
-    ports:
-      - "9093:9090"
-    environment:
-      - PEERS=kv-node-1:9090,kv-node-2:9090  # <--- ADDED THIS
-      - HOSTNAME=node3
-    volumes:
-      - ./cluster-data/node3:/app/kv-data
-    networks:
-      - kv-net
-
-networks:
-  kv-net:
-    driver: bridge
+    container_name: kv-node-3
+    ports: ["9093:9090", "8083:8080"]
+    volumes: ["./cluster-data/node3:/app/kv-data"]

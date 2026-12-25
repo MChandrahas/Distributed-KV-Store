@@ -5,6 +5,8 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.netty.channel.ChannelOption;
 import java.security.Security;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Opens gRPC connections that notice quickly when a node is gone. A killed pod's address does not
@@ -13,7 +15,11 @@ import java.util.concurrent.TimeUnit;
 final class Channels {
     private static final int CONNECT_MILLIS = 500;
 
+    // Otherwise gRPC prints a stack trace every time a node that is down cannot be found.
+    private static final Logger GRPC_LOG = Logger.getLogger("io.grpc");
+
     static {
+        GRPC_LOG.setLevel(Level.SEVERE);
         // Java and gRPC each remember a name's address for 30 seconds by default.
         Security.setProperty("networkaddress.cache.ttl", "1");
         Security.setProperty("networkaddress.cache.negative.ttl", "1");

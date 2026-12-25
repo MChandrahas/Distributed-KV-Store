@@ -298,6 +298,7 @@ public final class RaftNode implements AutoCloseable {
             }
             synchronized (this) {
                 if (stopped) return;
+                if (resp == null && p.reachable) System.out.println("[Raft] " + id + " cannot reach " + p.id);
                 p.reachable = resp != null;
                 if (resp == null) continue;
                 if (resp.getTerm() > wal.term()) stepDown(resp.getTerm());

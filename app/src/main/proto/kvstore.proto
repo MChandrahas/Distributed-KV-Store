@@ -4,23 +4,23 @@ package com.distributed.kv;
 option java_outer_classname = "KVStoreProto";
 
 service KVStore {
-  // Client facing
+  // Client facing. Both are answered by the leader only; other nodes return
+  // FAILED_PRECONDITION with the leader's address in the message.
   rpc Put (PutRequest) returns (PutResponse);
   rpc Get (GetRequest) returns (GetResponse);
 
-  // Raft Internal
+  // Raft internal
   rpc RequestVote (VoteRequest) returns (VoteResponse);
   rpc AppendEntries (AppendRequest) returns (AppendResponse);
 }
 
-// --- Client Messages ---
+// --- Client messages ---
 message PutRequest {
   string key = 1;
   string value = 2;
 }
 
 message PutResponse {
-  bool success = 1;
 }
 
 message GetRequest {
@@ -29,32 +29,49 @@ message GetRequest {
 
 message GetResponse {
   string value = 1;
+  bool found = 2;
 }
 
-// --- Raft Messages ---
+// --- Raft messages (names follow Figure 2 of the Raft paper) ---
 
-// "Vote for me!"
+// One slot in the replicated log. The index is its position, so it is not stored.
+message LogEntry {
+  int64 term = 1;
+  string key = 2;    // Empty for the no-op a new leader writes
+  string value = 3;
+}
+
 message VoteRequest {
-  int32 term = 1;          // Candidate's Term
-  string candidateId = 2;  // Who is asking?
+  int64 term = 1;
+  string candidateId = 2;
+  int64 lastLogIndex = 3;
+  int64 lastLogTerm = 4;
 }
 
 message VoteResponse {
-  int32 term = 1;          // Voter's current term
-  bool voteGranted = 2;    // Yes or No
+  int64 term = 1;
+  bool voteGranted = 2;
 }
 
-// "I am Leader / Here is data"
 message AppendRequest {
-  int32 term = 1;          // Leader's Term
-  string leaderId = 2;     // Leader ID
-  
-  // Replication Fields
-  string key = 3;          // (Optional) Key to replicate
-  string value = 4;        // (Optional) Value to replicate
+  int64 term = 1;
+  string leaderId = 2;
+  int64 prevLogIndex = 3;
+  int64 prevLogTerm = 4;
+  repeated LogEntry entries = 5;  // Empty for a heartbeat
+  int64 leaderCommit = 6;
 }
 
 message AppendResponse {
-  int32 term = 1;
+  int64 term = 1;
   bool success = 2;
+  int64 conflictIndex = 3;  // When success is false: where the leader should retry from
+}
+
+// --- On disk ---
+
+// Must survive a restart, or a node could vote twice in one term.
+message HardState {
+  int64 term = 1;
+  string votedFor = 2;
 }

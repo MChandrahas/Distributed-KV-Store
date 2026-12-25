@@ -4,7 +4,6 @@ import com.distributed.kv.KVStoreProto.GetRequest;
 import com.distributed.kv.KVStoreProto.GetResponse;
 import com.distributed.kv.KVStoreProto.PutRequest;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.ArrayList;
@@ -29,7 +28,7 @@ public class Client {
 
     Client(String addresses) {
         for (String a : addresses.split(",")) {
-            nodes.add(ManagedChannelBuilder.forTarget(a.contains(":") ? a : "localhost:" + a).usePlaintext().build());
+            nodes.add(Channels.open(a.contains(":") ? a : "localhost:" + a));
         }
     }
 

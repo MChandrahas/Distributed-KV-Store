@@ -12,7 +12,6 @@ import com.sun.net.httpserver.HttpServer;
 import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
-import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
 import java.net.InetSocketAddress;
@@ -100,12 +99,7 @@ public class Server {
         private final Map<String, ManagedChannel> channels = new HashMap<>();
 
         GrpcTransport(List<String> peers) {
-            for (String p : peers) {
-                channels.put(p, NettyChannelBuilder.forTarget(p).usePlaintext()
-                        // Notice a dead connection in seconds, not when TCP gives up.
-                        .keepAliveTime(2, TimeUnit.SECONDS).keepAliveTimeout(2, TimeUnit.SECONDS)
-                        .build());
-            }
+            for (String p : peers) channels.put(p, Channels.open(p));
         }
 
         private KVStoreGrpc.KVStoreBlockingStub stub(String peer) {

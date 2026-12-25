@@ -1,15 +1,13 @@
-# Build Stage
-FROM golang:alpine AS builder
+# Build stage
+FROM golang:1.25-alpine AS builder
 WORKDIR /app
-COPY . .
-# Initialize module if not already done (safety check)
+COPY go.mod go.sum ./
 RUN go mod download
-# Build the binary
-RUN go build -o exporter main.go
+COPY *.go ./
+RUN CGO_ENABLED=0 go build -o exporter .
 
-# Run Stage
-FROM alpine:latest
-WORKDIR /app
-COPY --from=builder /app/exporter .
+# Run stage
+FROM alpine:3.22
+COPY --from=builder /app/exporter /exporter
 EXPOSE 9100
-CMD ["./exporter"]
+CMD ["/exporter"]

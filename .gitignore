@@ -1,3 +1,8 @@
+# Written by a running node
+raft.log
+raft.meta
+raft.meta.tmp
+
 # Gradle files
 .gradle/
 build/

@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  java:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - run: ./gradlew test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-report
+          path: app/build/reports/tests/test
+
+  exporter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: go-kv-exporter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go-kv-exporter/go.mod
+          cache-dependency-path: go-kv-exporter/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+      - run: docker build .
+
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+      - name: Write, lose a node, write again, read back
+        run: |
+          kv() { docker compose exec -T node1 java -cp 'lib/*' com.distributed.kv.Client kv-node-1:9090,kv-node-2:9090,kv-node-3:9090 "$@"; }
+          kv PUT name Alice
+          docker compose stop node2
+          kv PUT name Bob
+          test "$(kv GET name)" = Bob
+      - run: docker compose logs
+        if: failure()

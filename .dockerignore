@@ -1,0 +1,6 @@
+.git
+.gradle
+**/build
+**/kv-data
+cluster-data
+go-kv-exporter

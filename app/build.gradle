@@ -31,7 +31,22 @@ protobuf {
     }
 }
 
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17 // The runtime image has Java 17, whatever JDK builds it
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    maxParallelForks = 3
+    testLogging { events 'passed', 'failed', 'skipped' }
+}
+
 task runClient(type: JavaExec) {
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'com.distributed.kv.Client'
+}
+
+task runTreeBenchmark(type: JavaExec) {
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'com.distributed.kv.BenchmarkTool'
 }

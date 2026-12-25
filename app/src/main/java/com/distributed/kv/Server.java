@@ -1,209 +1,182 @@
 package com.distributed.kv;
 
+import com.distributed.kv.KVStoreProto.AppendRequest;
+import com.distributed.kv.KVStoreProto.AppendResponse;
+import com.distributed.kv.KVStoreProto.GetRequest;
+import com.distributed.kv.KVStoreProto.GetResponse;
+import com.distributed.kv.KVStoreProto.PutRequest;
+import com.distributed.kv.KVStoreProto.PutResponse;
+import com.distributed.kv.KVStoreProto.VoteRequest;
+import com.distributed.kv.KVStoreProto.VoteResponse;
+import com.sun.net.httpserver.HttpServer;
+import io.grpc.ConnectivityState;
 import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
-import io.grpc.ServerBuilder;
+import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
-import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Random;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Runs one node: gRPC on port 9090 (clients and peers) and a JSON status page on port 8080.
+ *
+ * Environment: HOSTNAME is this node's name. PEERS lists every node in the cluster, this one
+ * included, as host:port,host:port. All nodes get the same PEERS.
+ */
 public class Server {
-    
-    private static final BPlusTree storage = new BPlusTree(128);
-    private static final List<KVStoreGrpc.KVStoreBlockingStub> peers = new ArrayList<>();
-    private static WAL wal;
-    private static RaftNode raft;
-    
-    // Background threads for Raft
-    private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
-    private static final Random random = new Random();
+    private static final int GRPC_PORT = 9090;
+    private static final int STATUS_PORT = 8080;
+    private static final int ELECTION_MILLIS = 1000;
+    private static final int REQUEST_MILLIS = 5000;
+    private static final int MAX_KEY_BYTES = 1024;
+    private static final int MAX_VALUE_BYTES = 1 << 20;
 
-    public static void main(String[] args) throws IOException, InterruptedException {
-        // 1. Setup ID and WAL
-        String nodeId = System.getenv("HOSTNAME");
-        if (nodeId == null) nodeId = "localhost"; // Fallback for local testing
-        
-        String dataDir = "kv-data";
-        new java.io.File(dataDir).mkdirs();
-        wal = new WAL(dataDir + "/" + nodeId + ".log");
-        wal.replay(storage);
+    public static void main(String[] args) throws Exception {
+        String hostname = System.getenv().getOrDefault("HOSTNAME", "localhost");
+        List<String> peers = new ArrayList<>();
+        String self = splitPeers(hostname, System.getenv().getOrDefault("PEERS", ""), peers);
 
-        raft = new RaftNode(nodeId);
+        RaftNode raft = new RaftNode(self, peers, Path.of("kv-data"), new GrpcTransport(peers),
+                ELECTION_MILLIS, REQUEST_MILLIS);
+        io.grpc.Server grpc = NettyServerBuilder.forPort(GRPC_PORT)
+                .permitKeepAliveTime(1, TimeUnit.SECONDS)
+                .addService(new KVService(raft))
+                .build().start();
+        HttpServer http = startStatusPage(raft);
+        System.out.println("Server " + self + " started, cluster of " + (peers.size() + 1));
 
-        // 2. Setup Peers (Other nodes)
-        String peersEnv = System.getenv("PEERS");
-        if (peersEnv != null && !peersEnv.isEmpty()) {
-            for (String addr : peersEnv.split(",")) {
-                String[] parts = addr.split(":");
-                ManagedChannel channel = ManagedChannelBuilder.forAddress(parts[0], Integer.parseInt(parts[1]))
-                        .usePlaintext().build();
-                peers.add(KVStoreGrpc.newBlockingStub(channel));
-            }
+        Runtime.getRuntime().addShutdownHook(new Thread(raft::close));
+        raft.awaitStopped(); // Returns on shutdown, or if the disk failed
+        grpc.shutdownNow();
+        http.stop(0);
+        System.exit(1); // Ignored during a normal shutdown, which has already set the exit code
+    }
+
+    /** Puts the other nodes into others and returns this node's own address. */
+    static String splitPeers(String hostname, String all, List<String> others) {
+        if (all.isBlank()) return hostname + ":" + GRPC_PORT; // Cluster of one
+        String self = null;
+        for (String address : all.split(",")) {
+            String a = address.trim();
+            // Kubernetes pods are "kv-0" to themselves and "kv-0.kv:9090" to others.
+            if (a.split("[.:]")[0].equals(hostname)) self = a;
+            else others.add(a);
+        }
+        // Counting ourselves as a fourth node would change what a majority is.
+        if (self == null) throw new IllegalArgumentException("PEERS=" + all + " does not include " + hostname);
+        return self;
+    }
+
+    private static HttpServer startStatusPage(RaftNode raft) throws Exception {
+        HttpServer http = HttpServer.create(new InetSocketAddress(STATUS_PORT), 0);
+        http.createContext("/status", exchange -> {
+            RaftNode.Status s = raft.status();
+            byte[] body = String.format(Locale.ROOT,
+                    "{\"leader\":%b,\"leaderId\":\"%s\",\"term\":%d,\"commitIndex\":%d,\"lastLogIndex\":%d,"
+                            + "\"writes\":%d,\"writeSeconds\":%.6f}%n",
+                    s.leader(), s.leaderId(), s.term(), s.commitIndex(), s.lastLogIndex(),
+                    s.writes(), s.writeSeconds()).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        http.start();
+        return http;
+    }
+
+    // --- OUTGOING RAFT MESSAGES ---
+
+    private static final class GrpcTransport implements RaftNode.Transport {
+        private final Map<String, ManagedChannel> channels = new HashMap<>();
+
+        GrpcTransport(List<String> peers) {
+            for (String p : peers) channels.put(p, Channels.open(p));
         }
 
-        // 3. Start Raft Background Tasks
-        startElectionTimer();
-        startHeartbeatSender();
-
-        // 4. Start Server
-        io.grpc.Server server = ServerBuilder.forPort(9090)
-                .addService(new KVServiceImpl())
-                .build()
-                .start();
-
-        System.out.println("Server started on Port 9090 as " + nodeId);
-        server.awaitTermination();
-    }
-
-    // --- RAFT LOGIC ---
-
-    private static void startElectionTimer() {
-        scheduler.scheduleAtFixedRate(() -> {
-            if (raft.getState() == RaftNode.State.LEADER) return;
-
-            // CHANGE THIS: Increase timeout to 1000ms - 2000ms
-            long timeout = 1000 + random.nextInt(1000); 
-            if (System.currentTimeMillis() - raft.getLastHeartbeat() > timeout) {
-                startElection();
-            }
-        }, 0, 200, TimeUnit.MILLISECONDS); // Check every 200ms
-    }
-
-    private static void startElection() {
-        System.out.println("--- ELECTION TIMEOUT! Becoming Candidate ---");
-        raft.setState(RaftNode.State.CANDIDATE);
-        raft.setTerm(raft.getTerm() + 1);
-        raft.voteFor(System.getenv("HOSTNAME"), raft.getTerm()); // Vote for self
-
-        int votes = 1;
-        for (KVStoreGrpc.KVStoreBlockingStub peer : peers) {
-            try {
-                KVStoreProto.VoteResponse resp = peer.requestVote(
-                    KVStoreProto.VoteRequest.newBuilder()
-                        .setTerm(raft.getTerm())
-                        .setCandidateId(System.getenv("HOSTNAME"))
-                        .build()
-                );
-                if (resp.getVoteGranted()) votes++;
-            } catch (Exception e) { /* Peer is down */ }
+        private KVStoreGrpc.KVStoreBlockingStub stub(String peer) {
+            ManagedChannel c = channels.get(peer);
+            // gRPC waits up to two minutes between reconnects. We already pace our own retries.
+            if (c.getState(true) == ConnectivityState.TRANSIENT_FAILURE) c.resetConnectBackoff();
+            return KVStoreGrpc.newBlockingStub(c).withDeadlineAfter(ELECTION_MILLIS / 2, TimeUnit.MILLISECONDS);
         }
 
-        if (votes > (peers.size() + 1) / 2) {
-            raft.setState(RaftNode.State.LEADER);
-            System.out.println(">>> I AM THE LEADER (Term " + raft.getTerm() + ") <<<");
-        }
-    }
-
-    private static void startHeartbeatSender() {
-        scheduler.scheduleAtFixedRate(() -> {
-            if (raft.getState() != RaftNode.State.LEADER) return;
-
-            for (KVStoreGrpc.KVStoreBlockingStub peer : peers) {
-                try {
-                    peer.appendEntries(KVStoreProto.AppendRequest.newBuilder()
-                        .setTerm(raft.getTerm())
-                        .setLeaderId(System.getenv("HOSTNAME"))
-                        .build());
-                } catch (Exception e) { /* Peer down */ }
-            }
-        }, 0, 200, TimeUnit.MILLISECONDS); // CHANGE THIS: Send every 200ms
-    }
-
-    // --- GRPC SERVICE ---
-
-    static class KVServiceImpl extends KVStoreGrpc.KVStoreImplBase {
-        
-        // 1. Handle Writes (Only Leader allowed)
         @Override
-        public void put(KVStoreProto.PutRequest req, StreamObserver<KVStoreProto.PutResponse> responseObserver) {
-            if (raft.getState() != RaftNode.State.LEADER) {
-                responseObserver.onError(new Exception("I am not the Leader"));
+        public VoteResponse requestVote(String peer, VoteRequest req) {
+            return stub(peer).requestVote(req);
+        }
+
+        @Override
+        public AppendResponse appendEntries(String peer, AppendRequest req) {
+            return stub(peer).appendEntries(req);
+        }
+    }
+
+    // --- INCOMING REQUESTS ---
+
+    private static final class KVService extends KVStoreGrpc.KVStoreImplBase {
+        private final RaftNode raft;
+
+        KVService(RaftNode raft) { this.raft = raft; }
+
+        @Override
+        public void put(PutRequest req, StreamObserver<PutResponse> out) {
+            answer(out, () -> {
+                checkSize("key", req.getKeyBytes().size(), 1, MAX_KEY_BYTES);
+                checkSize("value", req.getValueBytes().size(), 0, MAX_VALUE_BYTES);
+                raft.put(req.getKey(), req.getValue());
+                return PutResponse.getDefaultInstance();
+            });
+        }
+
+        @Override
+        public void get(GetRequest req, StreamObserver<GetResponse> out) {
+            answer(out, () -> {
+                String value = raft.get(req.getKey());
+                return value == null ? GetResponse.getDefaultInstance()
+                        : GetResponse.newBuilder().setFound(true).setValue(value).build();
+            });
+        }
+
+        @Override
+        public void requestVote(VoteRequest req, StreamObserver<VoteResponse> out) {
+            answer(out, () -> raft.onRequestVote(req));
+        }
+
+        @Override
+        public void appendEntries(AppendRequest req, StreamObserver<AppendResponse> out) {
+            answer(out, () -> raft.onAppendEntries(req));
+        }
+
+        private static void checkSize(String what, int bytes, int min, int max) {
+            if (bytes < min || bytes > max) {
+                throw new IllegalArgumentException(what + " must be " + min + " to " + max + " bytes");
+            }
+        }
+
+        private static <T> void answer(StreamObserver<T> out, Callable<T> work) {
+            T result;
+            try {
+                result = work.call();
+            } catch (Exception e) {
+                Status status = e instanceof RaftNode.NotLeaderException ? Status.FAILED_PRECONDITION
+                        : e instanceof RaftNode.UnknownOutcomeException ? Status.UNKNOWN
+                        : e instanceof IllegalArgumentException ? Status.INVALID_ARGUMENT
+                        : Status.INTERNAL;
+                if (status == Status.INTERNAL) System.err.println("Request failed: " + e);
+                out.onError(status.withDescription(e.getMessage()).asException());
                 return;
             }
-
-            try {
-                int key = Integer.parseInt(req.getKey());
-
-                // 1. Leader Write (Local Persistence)
-                wal.writeEntry(key, req.getValue());
-                storage.insert(key, req.getValue());
-                System.out.println("Leader applied: " + key);
-
-                // 2. Replicate to Followers
-                for (KVStoreGrpc.KVStoreBlockingStub peer : peers) {
-                    try {
-                        peer.appendEntries(KVStoreProto.AppendRequest.newBuilder()
-                            .setTerm(raft.getTerm())
-                            .setLeaderId(System.getenv("HOSTNAME"))
-                            .setKey(req.getKey())     // <--- SENDING DATA
-                            .setValue(req.getValue()) // <--- SENDING DATA
-                            .build());
-                    } catch (Exception e) {
-                        System.err.println("Replication failed: " + e.getMessage());
-                    }
-                }
-                
-                responseObserver.onNext(KVStoreProto.PutResponse.newBuilder().setSuccess(true).build());
-                responseObserver.onCompleted();
-
-            } catch (Exception e) {
-                responseObserver.onError(e);
-            }
-        }
-
-        @Override
-        public void get(KVStoreProto.GetRequest req, StreamObserver<KVStoreProto.GetResponse> responseObserver) {
-            int key = Integer.parseInt(req.getKey());
-            String val = storage.search(key);
-            KVStoreProto.GetResponse.Builder builder = KVStoreProto.GetResponse.newBuilder();
-            if (val != null) builder.setValue(val);
-            responseObserver.onNext(builder.build());
-            responseObserver.onCompleted();
-        }
-
-        // 2. Handle Vote Request
-        @Override
-        public void requestVote(KVStoreProto.VoteRequest req, StreamObserver<KVStoreProto.VoteResponse> responseObserver) {
-            boolean granted = raft.voteFor(req.getCandidateId(), req.getTerm());
-            responseObserver.onNext(KVStoreProto.VoteResponse.newBuilder()
-                .setTerm(raft.getTerm())
-                .setVoteGranted(granted)
-                .build());
-            responseObserver.onCompleted();
-        }
-
-        // 3. Handle Heartbeat
-        @Override
-        public void appendEntries(KVStoreProto.AppendRequest req, StreamObserver<KVStoreProto.AppendResponse> responseObserver) {
-            // 1. Heartbeat Logic
-            if (req.getTerm() >= raft.getTerm()) {
-                raft.setTerm(req.getTerm());
-                raft.setState(RaftNode.State.FOLLOWER);
-                raft.recordHeartbeat();
-            }
-            
-            // 2. Replication Logic (NEW)
-            if (!req.getKey().isEmpty()) {
-                try {
-                    int key = Integer.parseInt(req.getKey());
-                    wal.writeEntry(key, req.getValue()); // Write to Disk
-                    storage.insert(key, req.getValue()); // Write to RAM
-                    System.out.println("Follower replicated: " + key);
-                } catch (Exception e) {
-                    System.err.println("Follower write failed: " + e.getMessage());
-                }
-            }
-            
-            responseObserver.onNext(KVStoreProto.AppendResponse.newBuilder()
-                .setTerm(raft.getTerm())
-                .setSuccess(true)
-                .build());
-            responseObserver.onCompleted();
+            out.onNext(result);
+            out.onCompleted();
         }
     }
 }
